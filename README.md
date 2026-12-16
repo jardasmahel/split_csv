@@ -14,7 +14,7 @@ A lightweight, zero-dependency Python CLI tool and module for splitting large CS
 
 ## Requirements
 
-- Python 3.10 or newer
+- Python 3.11 or newer (compatible with Python 3.14)
 
 ---
 

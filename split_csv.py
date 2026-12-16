@@ -14,14 +14,24 @@ Key characteristics:
   chunks (`--equal`).
 """
 
-from __future__ import annotations
-
 import argparse
+from collections.abc import Iterator, Sequence
 import csv
 import math
+from os import PathLike
 from pathlib import Path
 import sys
-from typing import Iterator, TextIO
+from typing import Self, TextIO
+
+__all__ = [
+    "DEFAULT_ROWS_PER_FILE",
+    "count_data_rows",
+    "iter_records",
+    "main",
+    "split_csv",
+]
+
+DEFAULT_ROWS_PER_FILE = 7000
 
 
 class _RawRowTracker:
@@ -33,11 +43,13 @@ class _RawRowTracker:
     returns the exact, unparsed string that formed that row.
     """
 
+    __slots__ = ("_file_obj", "_buffer")
+
     def __init__(self, file_obj: TextIO) -> None:
         self._file_obj = file_obj
         self._buffer: list[str] = []
 
-    def __iter__(self) -> _RawRowTracker:
+    def __iter__(self) -> Self:
         return self
 
     def __next__(self) -> str:
@@ -50,6 +62,23 @@ class _RawRowTracker:
         raw = "".join(self._buffer)
         self._buffer.clear()
         return raw
+
+
+def _set_max_csv_field_size_limit() -> int:
+    """Raise `csv.field_size_limit` to the largest value supported on this platform.
+
+    Returns:
+        The previous field size limit so callers can restore it.
+    """
+    previous_limit = csv.field_size_limit()
+    limit = sys.maxsize
+    while limit > previous_limit:
+        try:
+            csv.field_size_limit(limit)
+            break
+        except OverflowError:
+            limit >>= 1
+    return previous_limit
 
 
 def iter_records(file_obj: TextIO, raw_lines: bool = False) -> Iterator[str]:
@@ -66,15 +95,21 @@ def iter_records(file_obj: TextIO, raw_lines: bool = False) -> Iterator[str]:
         yield from file_obj
         return
 
-    # Raise field size limit to handle large CSV cells without failing.
-    csv.field_size_limit(sys.maxsize)
-    tracker = _RawRowTracker(file_obj)
-    reader = csv.reader(tracker)
-    for _ in reader:
-        yield tracker.take_raw()
+    # Raise field size limit safely to handle large CSV cells without mutating
+    # global csv state permanently.
+    previous_limit = _set_max_csv_field_size_limit()
+    try:
+        tracker = _RawRowTracker(file_obj)
+        reader = csv.reader(tracker)
+        for _ in reader:
+            yield tracker.take_raw()
+    finally:
+        csv.field_size_limit(previous_limit)
 
 
-def count_data_rows(input_path: Path, raw_lines: bool = False) -> int:
+def count_data_rows(
+    input_path: str | PathLike[str], raw_lines: bool = False
+) -> int:
     """Count total data rows (excluding the first header row) in a CSV file.
 
     Args:
@@ -84,19 +119,20 @@ def count_data_rows(input_path: Path, raw_lines: bool = False) -> int:
     Returns:
         Number of data rows after the header (0 if the file is empty or header-only).
     """
-    with input_path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+    source_path = Path(input_path)
+    with source_path.open(
+        "r", encoding="utf-8", errors="surrogateescape", newline=""
+    ) as f:
         records = iter_records(f, raw_lines=raw_lines)
-        try:
-            next(records)  # Skip header
-        except StopIteration:
+        if next(records, None) is None:
             return 0
         return sum(1 for _ in records)
 
 
 def split_csv(
-    input_path: Path,
-    rows_per_file: int = 7000,
-    output_dir: Path | None = None,
+    input_path: str | PathLike[str],
+    rows_per_file: int = DEFAULT_ROWS_PER_FILE,
+    output_dir: str | PathLike[str] | None = None,
     prefix: str | None = None,
     equal_chunks: bool = False,
     raw_lines: bool = False,
@@ -111,7 +147,8 @@ def split_csv(
             same directory as `input_path`.
         prefix: Filename prefix for generated files. Defaults to `<input_stem>_part_`.
         equal_chunks: If True, pre-counts the rows and distributes them evenly across
-            the minimum number of files needed so no file exceeds `rows_per_file`.
+            the minimum number of files needed so no file exceeds `rows_per_file` and
+            file sizes differ by at most 1 row.
         raw_lines: If True, splits strictly on physical lines instead of parsing
             quoted multiline CSV fields.
 
@@ -125,29 +162,32 @@ def split_csv(
     if rows_per_file <= 0:
         raise ValueError("rows_per_file must be a positive integer.")
 
-    if not input_path.is_file():
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+    source_path = Path(input_path)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Input file not found: {source_path}")
 
-    target_dir = output_dir if output_dir is not None else input_path.parent
+    target_dir = Path(output_dir) if output_dir is not None else source_path.parent
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    file_prefix = prefix if prefix is not None else f"{input_path.stem}_part_"
-    suffix = input_path.suffix or ".csv"
+    file_prefix = prefix if prefix is not None else f"{source_path.stem}_part_"
+    suffix = source_path.suffix or ".csv"
 
-    total_data_rows: int | None = None
+    equal_base_rows: int | None = None
+    equal_remainder = 0
     if equal_chunks:
-        total_data_rows = count_data_rows(input_path, raw_lines=raw_lines)
+        total_data_rows = count_data_rows(source_path, raw_lines=raw_lines)
         if total_data_rows > 0:
             num_files = math.ceil(total_data_rows / rows_per_file)
-            rows_per_file = math.ceil(total_data_rows / num_files)
+            equal_base_rows, equal_remainder = divmod(total_data_rows, num_files)
 
     created_files: list[Path] = []
 
-    with input_path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as infile:
+    with source_path.open(
+        "r", encoding="utf-8", errors="surrogateescape", newline=""
+    ) as infile:
         records = iter_records(infile, raw_lines=raw_lines)
-        try:
-            header = next(records)
-        except StopIteration:
+        header = next(records, None)
+        if header is None:
             return created_files
 
         # Ensure header ends with a newline in case the file only had 1 line without newline
@@ -156,14 +196,20 @@ def split_csv(
 
         part_num = 0
         current_row_count = 0
+        current_part_limit = rows_per_file
         outfile: TextIO | None = None
 
         try:
             for record in records:
-                if outfile is None or current_row_count >= rows_per_file:
+                if outfile is None or current_row_count >= current_part_limit:
                     if outfile is not None:
                         outfile.close()
+                        outfile = None
                     part_num += 1
+                    if equal_base_rows is not None:
+                        current_part_limit = equal_base_rows + (
+                            1 if part_num <= equal_remainder else 0
+                        )
                     out_path = target_dir / f"{file_prefix}{part_num:03d}{suffix}"
                     outfile = out_path.open(
                         "w", encoding="utf-8", errors="surrogateescape", newline=""
@@ -181,8 +227,8 @@ def split_csv(
     return created_files
 
 
-def main() -> int:
-    """CLI entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """Build and return the CLI argument parser."""
     parser = argparse.ArgumentParser(
         description="Split a CSV file into smaller chunks while preserving the header row.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -203,8 +249,8 @@ def main() -> int:
         "-n",
         "--rows",
         type=int,
-        default=7000,
-        help="Number of data rows per split file (default: 7000).",
+        default=DEFAULT_ROWS_PER_FILE,
+        help=f"Number of data rows per split file (default: {DEFAULT_ROWS_PER_FILE}).",
     )
     parser.add_argument(
         "-o",
@@ -231,8 +277,13 @@ def main() -> int:
         action="store_true",
         help="Split strictly by physical lines instead of parsing quoted CSV records.",
     )
+    return parser
 
-    args = parser.parse_args()
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     try:
         output_files = split_csv(
@@ -243,7 +294,7 @@ def main() -> int:
             equal_chunks=args.equal,
             raw_lines=args.raw_lines,
         )
-    except Exception as exc:
+    except (OSError, ValueError, csv.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
